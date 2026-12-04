@@ -569,8 +569,10 @@ class TestMockLocationRefusal(IngestTestCase):
 
 class TestBranchPositions(unittest.TestCase):
     def test_it_reads_redis_and_nothing_else(self) -> None:
-        """Polled as a realtime fallback, so it must stay free of database work."""
-        with patch.object(tracking.location_cache, "read_branch_positions", return_value=[{"party": "HR-EMP-1"}]):
+        """The position side comes from Redis; DB enrichment lives in live_board (tested there)."""
+        with patch.object(tracking.location_cache, "read_branch_positions", return_value=[{"party": "HR-EMP-1"}]), patch.object(
+            tracking, "_enrich_positions", side_effect=lambda branch, positions: positions
+        ):
             result = tracking.branch_positions("Dokki")
 
         self.assertEqual("Dokki", result["branch"])

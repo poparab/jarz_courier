@@ -594,15 +594,16 @@ def ingest_pings(pings: Any = None) -> Dict[str, Any]:
 
 @frappe.whitelist(allow_guest=False)
 def get_live_positions(branch: Optional[str] = None) -> Dict[str, Any]:
-    """Live courier positions for the ops board. Read-only, Redis only.
+    """Live courier positions for the ops board. Read-only.
 
     Never unscoped. A branch list that resolves to empty returns nothing rather than
     everything — the same rule the run sheet and the deposit queue follow, and for the
     same reason: widening a query because a scope resolved to nothing is how one
     branch's operation ends up on another branch's screen.
 
-    No database query is involved, so this is safe to poll as a fallback for the
-    realtime feed.
+    Positions come from Redis; the additive status / orders / today fields cost a fixed
+    handful of batched queries per branch (see ``services/live_board``), with the day
+    counters cached for 60 s, so this stays safe to poll as a fallback for realtime.
     """
     _ensure_ops_permission()
     try:

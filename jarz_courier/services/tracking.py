@@ -62,6 +62,7 @@ from jarz_courier.services import (
     anomaly,
     courier_run,
     geo_track,
+    live_board,
     location_cache,
     pos_bridge,
     track_points,
@@ -555,7 +556,8 @@ def branch_positions(branch: str) -> Dict[str, Any]:
 
     Positions come from Redis; the ops board polls this as a fallback for the
     realtime feed, so it has to stay cheap enough to call every few seconds
-    without anybody thinking about it.
+    without anybody thinking about it. ``live_board`` adds status, orders and the
+    day's counters with one batched query per table (day counters cached 60 s).
 
     The one exception to "Redis only" is the courier's display name. Redis holds
     ``party`` — an Employee id like ``HR-EMP-000007`` — because that is what the
@@ -571,6 +573,10 @@ def branch_positions(branch: str) -> Dict[str, Any]:
     better than a missing courier.
     """
     positions = location_cache.read_branch_positions(branch)
+
+    # Additive enrichment (status, orders, today counters, on-duty couriers with no
+    # position). Entirely fail-open: any failure leaves the plain Redis rows below.
+    positions = _enrich_positions(branch, positions)
 
     employee_ids = []
     for position in positions:
@@ -608,6 +614,49 @@ def branch_positions(branch: str) -> Dict[str, Any]:
         "couriers": positions,
         "count": len(positions),
     }
+
+
+def _enrich_positions(branch: str, positions: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Merge :mod:`live_board` data into the Redis rows; never raises, never drops one.
+
+    Couriers who are on duty (open duty or run) but have no live position are appended
+    with null coordinates and status ``offline`` so the board can still list them.
+    """
+    try:
+        data = live_board.gather(branch)
+        now_epoch = time.time()
+        by_key = {
+            (str(p.get("party_type") or ""), str(p.get("party") or "")): p for p in positions
+        }
+        keys = list(by_key)
+        keys += [k for k in data["on_duty"] if k not in by_key]
+        merged: List[Dict[str, Any]] = []
+        for key in keys:
+            position = by_key.get(key)
+            row = dict(position) if position else {
+                "party_type": key[0],
+                "party": key[1],
+                "branch": branch,
+                "lat": None,
+                "lng": None,
+                "ts": None,
+                "epoch": None,
+            }
+            row.update(
+                live_board.build_courier(
+                    position,
+                    key,
+                    branch,
+                    data,
+                    now_epoch=now_epoch,
+                    epoch_to_str=_epoch_to_site_datetime_string,
+                )
+            )
+            merged.append(row)
+        return merged
+    except Exception:
+        frappe.log_error(frappe.get_traceback(), "jarz_courier: live board enrichment failed")
+        return positions
 
 
 # ─────────────────────────────────────────────────────────────────────────────
