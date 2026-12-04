@@ -58,7 +58,14 @@ from jarz_courier.constants import (
     QUERY_LIMITS,
     SEVERITY,
 )
-from jarz_courier.services import anomaly, courier_run, geo_track, location_cache, pos_bridge
+from jarz_courier.services import (
+    anomaly,
+    courier_run,
+    geo_track,
+    location_cache,
+    pos_bridge,
+    track_points,
+)
 
 #: A handset dated further ahead than this is rejected. Without the ceiling, a phone
 #: whose clock says 2031 pins the "is this fix newer than the stored one?" comparison
@@ -313,6 +320,7 @@ def ingest(
     pings: Sequence[Dict[str, Any]],
     duty: Optional[str] = None,
     device: Optional[str] = None,
+    source: str = "",
 ) -> Dict[str, Any]:
     """Accept one or many fixes. The single entry point for both API endpoints.
 
@@ -332,6 +340,14 @@ def ingest(
     * The **live position only moves forward.** A backlog fix that is older than the
       stored position updates the trail but not the position — otherwise a courier
       flushing a tunnel's worth of fixes would appear to teleport back to the tunnel.
+
+    **Every normalised fix — real and mocked — is also written to
+    ``Courier Track Point``** (one bulk ``INSERT IGNORE`` per batch, see
+    ``services.track_points``). That is the durable, timestamped history behind the
+    route API; the Redis trail stays the hot path for live detection. A failed
+    history write is logged and swallowed — it must never cost the live position.
+    ``source`` (``app`` / ``web`` / ``owntracks``) is stored on each row when the
+    caller knows it.
     """
     result: Dict[str, Any] = {
         "run": None,
@@ -377,6 +393,12 @@ def ingest(
         normalised.append(fix)
 
     normalised.sort(key=lambda f: f["epoch"])
+
+    # Durable history first, before anything below can raise. persist() swallows
+    # its own errors, so this line cannot affect the rest of the ingest.
+    track_points.persist(
+        normalised, recorded_at_for=_epoch_to_site_datetime_string, source=source
+    )
 
     mocked = [f for f in normalised if f["is_mocked"]]
     real = [f for f in normalised if not f["is_mocked"]]

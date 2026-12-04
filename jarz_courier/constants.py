@@ -24,6 +24,10 @@ class DOCTYPES:
     COURIER_ANOMALY = "Courier Anomaly"
     #: Left Branch / Arrived / Back At Branch milestones, one row per (invoice, event).
     COURIER_STOP_EVENT = "Courier Stop Event"
+    #: One row per GPS fix, kept for TRACK.RETENTION_DAYS. The durable counterpart of
+    #: the 12 h Redis trail: the route history the owner reads, and the dataset a
+    #: later dispatch-suggestion phase learns from.
+    COURIER_TRACK_POINT = "Courier Track Point"
 
 
 # ── Roles ───────────────────────────────────────────────────────────────
@@ -262,6 +266,51 @@ class QUERY_LIMITS:
     STALE_DUTIES_PER_SWEEP = 200
     PROOFS_PER_CONSENSUS_PASS = 2000
     PUSH_TOKENS_PER_SEND = 200
+    #: Points one ``get_route`` call returns. A courier pinging every 5 s for a
+    #: 12 h shift is ~8.6k fixes, so the cap sits above a real day; beyond it the
+    #: response is thinned (every Nth point) rather than cut, so the route still
+    #: spans the whole day.
+    ROUTE_POINTS = 10000
+    #: Fixes the day summary reads PER COURIER, and couriers it covers per call. Four
+    #: couriers x ~9k fixes is the real size; the caps only stop a bad date or a
+    #: runaway tracker from turning a manager's screen into a table scan.
+    SUMMARY_POINTS = 20000
+    SUMMARY_COURIERS = 50
+    #: Invoices one ``get_route`` response carries (a courier does ~15-30 a day).
+    ROUTE_ORDERS = 60
+    #: Open runs one live-behaviour tick will examine, and fixes read per run.
+    LIVE_RUNS_PER_TICK = 100
+    LIVE_FIXES_PER_RUN = 5000
+    #: Track points one retention batch deletes, and how many batches one job runs.
+    TRACK_PURGE_BATCH = 5000
+    TRACK_PURGE_BATCHES = 40
+    #: Courier Stop Event / Anomaly / invoice rows read into one route response.
+    ROUTE_EVENTS = 500
+
+
+class TRACK:
+    """Knobs for the durable track history and its read API."""
+
+    #: Points older than this are deleted by the daily job. 120 days covers a full
+    #: quarter of dispatch history plus a month of slack for a late review.
+    RETENTION_DAYS = 120
+    #: Display threshold for a "stop" on the route map: stationary >= 3 min inside a
+    #: 60 m circle. Deliberately lower than anomaly.IDLE_MIN_SECONDS (20 min): a map
+    #: should show every door and every cigarette break; only the long ones are flags.
+    STOP_MIN_SECONDS = 3 * 60
+    STOP_RADIUS_M = 60.0
+    #: A stop within this of an invoice's address pin is attributed to that customer.
+    CUSTOMER_STOP_RADIUS_M = 150.0
+    #: A run whose last ping is older than this is not "live" and is left to the
+    #: stale-ping watchdog.
+    LIVE_ACTIVE_WINDOW_MIN = 30
+    #: Between two fixes this slow the courier is "stationary", this fast "moving".
+    #: 1 m/s (3.6 km/h) sits above GPS drift on a parked phone (~0.5 m/s at a 5 s
+    #: cadence) and below a slow walk.
+    MOVING_SPEED_MPS = 1.0
+    #: A silence longer than this between two fixes is counted as a gap, not as
+    #: moving or stationary time — nobody knows what happened inside it.
+    GAP_SECONDS = 10 * 60
 
 
 class OWNTRACKS:
@@ -332,5 +381,6 @@ __all__ = [
     "ROLES",
     "RUN_STATUS",
     "SEVERITY",
+    "TRACK",
     "WS_EVENTS",
 ]

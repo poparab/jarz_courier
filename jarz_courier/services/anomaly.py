@@ -46,8 +46,17 @@ from jarz_courier.constants import (
     QUERY_LIMITS,
     RUN_STATUS,
     SEVERITY,
+    TRACK,
 )
-from jarz_courier.services import courier_run, geo_track, location_cache, pos_bridge
+from jarz_courier.services import (
+    courier_run,
+    geo_track,
+    location_cache,
+    pos_bridge,
+    run_sheet,
+    stop_events,
+    track_points,
+)
 
 DOCTYPE = DOCTYPES.COURIER_ANOMALY
 
@@ -433,8 +442,92 @@ def _detect_mock_gps(run: Dict[str, Any], fixes: Sequence[Dict[str, Any]]) -> Li
     return [result] if result.get("created") else []
 
 
+def idle_dedupe_key(kind: str, run_name: Any, bucket: int, severity: str) -> str:
+    """Stable key for one idle / unexpected-stop finding at one severity.
+
+    ``bucket`` is the segment's start minute, so the key survives every 5-minute tick
+    of the live pass even as the segment grows. **Severity is part of the key on
+    purpose**: a Medium finding at 20 minutes must not shadow the High one the same
+    stop earns at 45, or the escalation (and its fresh push) would be swallowed by the
+    "already flagged" check. The run-close pass uses this same function, so a stop the
+    live pass already reported at a given severity is not filed twice at close.
+    """
+    return f"{kind}::{run_name}::{bucket}::{severity}"
+
+
+def classify_idle_segments(
+    segments: Sequence[Dict[str, Any]],
+    *,
+    customer_points: Sequence[Tuple[Any, Any]],
+    fence: Optional[Dict[str, float]] = None,
+    holding_orders: bool = False,
+) -> List[Dict[str, Any]]:
+    """Turn raw stationary segments into findings-to-file. Pure — no frappe, no I/O.
+
+    Per segment, in this order:
+
+    1. **Inside the branch geofence.** With no Out-for-Delivery orders it is the
+       courier waiting for the next dispatch — normal, never flagged. With orders in
+       hand it is "dispatched but not leaving", which IS worth a flag, filed as an
+       idle (not an unexpected stop: the branch is where he is meant to be) and
+       labelled as such. No fence (no Shift Location) means no exclusion.
+    2. **Far from every known customer** (>= ``UNEXPECTED_STOP_MIN_DISTANCE_M``) → an
+       unexpected stop; otherwise a plain idle ("a slow delivery").
+
+    A segment below the idle threshold yields nothing. ``customer_points`` is
+    whatever the caller considers a legitimate stopping place: delivered stops at run
+    close; delivered plus Out-for-Delivery pins live.
+    """
+    decisions: List[Dict[str, Any]] = []
+    for segment in segments or []:
+        severity = idle_severity(segment["seconds"])
+        if not severity:
+            continue
+
+        minutes = round(segment["seconds"] / 60.0, 1)
+        bucket = int(float(segment["from_epoch"]) // 60)
+        base = {
+            "severity": severity,
+            "minutes": minutes,
+            "bucket": bucket,
+            "lat": segment["lat"],
+            "lng": segment["lng"],
+            "nearest": None,
+            "at_branch": False,
+            "holding_orders": bool(holding_orders),
+        }
+
+        if fence and geo_track.is_valid_coordinate(fence.get("latitude"), fence.get("longitude")):
+            inside = (
+                geo_track.haversine_m(
+                    float(segment["lat"]),
+                    float(segment["lng"]),
+                    float(fence["latitude"]),
+                    float(fence["longitude"]),
+                )
+                <= float(fence.get("radius_m") or 0)
+            )
+            if inside:
+                if not holding_orders:
+                    continue
+                decisions.append({**base, "kind": "idle", "at_branch": True})
+                continue
+
+        nearest = geo_track.nearest_distance_m(segment["lat"], segment["lng"], customer_points)
+        far_from_customers = (
+            nearest is not None and nearest >= UNEXPECTED_STOP_MIN_DISTANCE_M
+        ) or (nearest is None and bool(customer_points))
+        base["nearest"] = nearest
+
+        if far_from_customers and segment["seconds"] >= UNEXPECTED_STOP_MIN_SECONDS:
+            decisions.append({**base, "kind": "unexpected_stop"})
+        else:
+            decisions.append({**base, "kind": "idle"})
+    return decisions
+
+
 def _detect_idle_and_unexpected_stops(
-    run: Dict[str, Any], fixes: Sequence[Dict[str, Any]]
+    run: Dict[str, Any], fixes: Sequence[Dict[str, Any]], *, live: bool = False
 ) -> List[Dict[str, Any]]:
     """Long stationary periods, split by whether a customer was there.
 
@@ -443,6 +536,16 @@ def _detect_idle_and_unexpected_stops(
     segment 800 m from every address is a stop nobody ordered. Reporting both from
     one pass keeps them consistent — two independent detectors would eventually
     disagree about whether a given stop was "at" an address.
+
+    ``live=True`` is the 5-minute pass over an OPEN run. ``geo_track.idle_segments``
+    already returns the **unterminated tail** segment (the loop's ``at_end`` branch
+    closes the final anchor), so a courier who has been parked for 25 minutes *right
+    now* is seen without waiting for him to move or the shift to end. The only
+    differences live are the customer set (Out-for-Delivery pins are legitimate
+    stopping places too) and that the segment can still grow — which the severity in
+    the dedupe key handles.
+
+    Work is skipped entirely (no extra queries) when there is no segment to judge.
     """
     segments = geo_track.idle_segments(
         fixes, min_seconds=IDLE_MIN_SECONDS, radius_m=IDLE_RADIUS_M
@@ -450,65 +553,105 @@ def _detect_idle_and_unexpected_stops(
     if not segments:
         return []
 
-    stop_points = _delivered_stop_points(run)
+    out_for_delivery = _out_for_delivery_stops(run)
+    customer_points = list(_delivered_stop_points(run))
+    if live:
+        customer_points += [
+            pin for pin in (stop_events._stop_pin(s) for s in out_for_delivery) if pin
+        ]
+    fence = _branch_fence(run)
+
+    decisions = classify_idle_segments(
+        segments,
+        customer_points=customer_points,
+        fence=fence,
+        holding_orders=bool(out_for_delivery),
+    )
+
     findings: List[Dict[str, Any]] = []
+    for decision in decisions:
+        minutes = decision["minutes"]
+        nearest = decision["nearest"]
+        common = dict(
+            severity=decision["severity"],
+            party_type=run.get("party_type"),
+            party=run.get("party"),
+            branch=run.get("branch"),
+            run=run.get("name"),
+            latitude=decision["lat"],
+            longitude=decision["lng"],
+        )
 
-    for segment in segments:
-        minutes = round(segment["seconds"] / 60.0, 1)
-        nearest = geo_track.nearest_distance_m(segment["lat"], segment["lng"], stop_points)
-        far_from_customers = (
-            nearest is not None and nearest >= UNEXPECTED_STOP_MIN_DISTANCE_M
-        ) or (nearest is None and bool(stop_points))
-
-        # Bucketed by start time so a re-run of the pass produces the same key even
-        # if the segment boundaries shift by a fix or two.
-        bucket = int(float(segment["from_epoch"]) // 60)
-
-        if far_from_customers and segment["seconds"] >= UNEXPECTED_STOP_MIN_SECONDS:
+        if decision["kind"] == "unexpected_stop":
             result = flag(
                 anomaly_type=ANOMALY_TYPE.UNEXPECTED_STOP,
-                severity=idle_severity(segment["seconds"]) or SEVERITY.LOW,
                 reason=_(
                     "Stopped for {0} minutes at a location {1} m from the nearest "
                     "delivered address."
                 ).format(minutes, int(nearest) if nearest is not None else "?"),
-                party_type=run.get("party_type"),
-                party=run.get("party"),
-                branch=run.get("branch"),
-                run=run.get("name"),
                 observed=float(nearest) if nearest is not None else None,
                 threshold=UNEXPECTED_STOP_MIN_DISTANCE_M,
                 unit="m",
-                latitude=segment["lat"],
-                longitude=segment["lng"],
-                dedupe_key=f"unexpected_stop::{run.get('name')}::{bucket}",
+                dedupe_key=idle_dedupe_key(
+                    "unexpected_stop", run.get("name"), decision["bucket"], decision["severity"]
+                ),
+                **common,
             )
         else:
-            severity = idle_severity(segment["seconds"])
-            if not severity:
-                continue
+            if decision["at_branch"]:
+                reason = _(
+                    "Stationary for {0} minutes at the branch while holding "
+                    "out-for-delivery orders (dispatched but not leaving)."
+                ).format(minutes)
+            else:
+                reason = _("Stationary for {0} minutes within a {1} m circle.").format(
+                    minutes, int(IDLE_RADIUS_M)
+                )
             result = flag(
                 anomaly_type=ANOMALY_TYPE.IDLE,
-                severity=severity,
-                reason=_("Stationary for {0} minutes within a {1} m circle.").format(
-                    minutes, int(IDLE_RADIUS_M)
-                ),
-                party_type=run.get("party_type"),
-                party=run.get("party"),
-                branch=run.get("branch"),
-                run=run.get("name"),
+                reason=reason,
                 observed=minutes,
                 threshold=round(IDLE_MIN_SECONDS / 60.0, 1),
                 unit="minutes",
-                latitude=segment["lat"],
-                longitude=segment["lng"],
-                dedupe_key=f"idle::{run.get('name')}::{bucket}",
+                dedupe_key=idle_dedupe_key(
+                    "idle", run.get("name"), decision["bucket"], decision["severity"]
+                ),
+                **common,
             )
 
         if result.get("created"):
             findings.append(result)
 
     return findings
+
+
+def _branch_fence(run: Dict[str, Any]) -> Optional[Dict[str, float]]:
+    """The courier's branch geofence (HRMS Shift Location), or ``None``. Never raises.
+
+    ``None`` — no Shift Location, a Supplier courier, HRMS absent — means "no
+    exclusion": the detector then behaves exactly as before rather than guessing a
+    branch position it does not have.
+    """
+    try:
+        return stop_events.branch_geofence(str(run.get("party_type") or ""), str(run.get("party") or ""))
+    except Exception:
+        return None
+
+
+def _out_for_delivery_stops(run: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """The courier's current Out-for-Delivery stops, or ``[]``. Never raises."""
+    branch = str(run.get("branch") or "").strip()
+    if not branch:
+        return []
+    try:
+        sheet = run_sheet.get_run(
+            party_type=str(run.get("party_type") or ""),
+            party=str(run.get("party") or ""),
+            branches=[branch],
+        )
+        return list((sheet or {}).get("stops") or [])
+    except Exception:
+        return []
 
 
 def _detect_speeding(run: Dict[str, Any], fixes: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -542,7 +685,9 @@ def _detect_speeding(run: Dict[str, Any], fixes: Sequence[Dict[str, Any]]) -> Li
         unit="km/h",
         latitude=fastest["lat"],
         longitude=fastest["lng"],
-        dedupe_key=f"speeding::{run.get('name')}",
+        # Severity in the key so a Low reading early in a shift cannot shadow the
+        # High one later in it (same escalation rule as idle).
+        dedupe_key=f"speeding::{run.get('name')}::{severity}",
     )
     return [result] if result.get("created") else []
 
@@ -831,6 +976,81 @@ def _silent_minutes(run: Dict[str, Any]) -> float:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Live behaviour — the same detectors, run while the courier is still out
+# ─────────────────────────────────────────────────────────────────────────────
+
+def open_live_runs(*, window_minutes: int = TRACK.LIVE_ACTIVE_WINDOW_MIN) -> List[Dict[str, Any]]:
+    """Open runs that pinged within the last *window_minutes*. Never raises.
+
+    Runs that have gone quieter than that are the stale-ping watchdog's, not this
+    pass's: judging behaviour from a trail that ended an hour ago would flag where
+    the courier *was*, not what he is doing.
+    """
+    cutoff = add_to_date(now_datetime(), minutes=-int(window_minutes))
+    try:
+        return frappe.get_all(
+            DOCTYPES.COURIER_RUN,
+            filters={"status": RUN_STATUS.OPEN, "last_ping_on": [">=", cutoff]},
+            fields=list(courier_run.RUN_FIELDS),
+            order_by="last_ping_on desc",
+            limit=QUERY_LIMITS.LIVE_RUNS_PER_TICK,
+        ) or []
+    except Exception:
+        frappe.log_error(frappe.get_traceback(), "jarz_courier: live run lookup failed")
+        return []
+
+
+def _live_fixes(run: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """The run's raw fixes: durable table first, Redis trail as the fallback.
+
+    The table is preferred because it outlives the 12 h trail and the 5 000-point
+    trim; Redis covers a site where ingest has not yet written a row for this run
+    (first tick after deploy, or a failed history insert).
+    """
+    fixes = track_points.load_run_fixes(str(run.get("name") or ""))
+    if fixes:
+        return fixes
+    try:
+        return [
+            f
+            for f in location_cache.read_trail(str(run.get("branch") or ""), str(run.get("party") or ""))
+            if not f.get("is_mocked")
+        ]
+    except Exception:
+        return []
+
+
+def detect_live_behaviour() -> Dict[str, Any]:
+    """Idle, unexpected-stop and speeding detection over every open, recently-active run.
+
+    Closes the gap where a courier idling *now* was not noticed until his shift
+    ended. Detour, ping-gap and mock stay close-time: a detour ratio is meaningless
+    before the route is complete, and the stale-ping watchdog already owns "no data".
+
+    Every finding goes through :func:`flag`, so the dedupe key, the Medium+ push to
+    branch ops and the realtime alert are exactly the existing behaviour. One bad run
+    is logged and skipped — it cannot stop the others — and the whole pass is bounded
+    by ``QUERY_LIMITS.LIVE_RUNS_PER_TICK`` runs x ``LIVE_FIXES_PER_RUN`` fixes.
+    """
+    runs = open_live_runs()
+    findings = 0
+    failed = 0
+    for run in runs:
+        try:
+            fixes = _live_fixes(run)
+            if len(fixes) < 2:
+                continue
+            findings += len(_detect_idle_and_unexpected_stops(run, fixes, live=True))
+            findings += len(_detect_speeding(run, fixes))
+        except Exception:
+            failed += 1
+            frappe.log_error(
+                frappe.get_traceback(), f"jarz_courier: live detection failed for {run.get('name')}"
+            )
+    return {"examined": len(runs), "findings": findings, "failed": failed}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Scheduled entry points — must never raise (they run inside the scheduler)
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -887,6 +1107,7 @@ def scheduled_detect() -> Dict[str, Any]:
     summary: Dict[str, Any] = {}
     for name, step in (
         ("stale", watch_stale_pings),
+        ("live", detect_live_behaviour),
         ("runs", sweep_unchecked_runs),
         ("proofs", detect_far_from_pin),
     ):

@@ -44,6 +44,7 @@ from jarz_courier.services import (
     location_cache,
     owntracks_steering,
     pos_bridge,
+    route_read,
     run_sheet,
     stop_events,
     tamper_watch,
@@ -118,6 +119,7 @@ def ingest_ping(
             branch=identity["branch"],
             pings=pings,
             duty=(open_duty or {}).get("name"),
+            source=stop_events.SOURCE_APP,
         )
         _record_stop_events(identity, pings, run=result.get("run"), source=stop_events.SOURCE_APP)
         return {"success": True, **result}
@@ -253,6 +255,7 @@ def _ingest_owntracks(payload: Dict[str, Any]) -> Dict[str, Any]:
                 branch=branch,
                 pings=[fix],
                 duty=(open_duty or {}).get("name"),
+                source=stop_events.SOURCE_OWNTRACKS,
             )
             result.update(ingested)
             _record_stop_events(
@@ -578,6 +581,7 @@ def ingest_pings(pings: Any = None) -> Dict[str, Any]:
             branch=identity["branch"],
             pings=batch,
             duty=(open_duty or {}).get("name"),
+            source=stop_events.SOURCE_APP,
         )
         _record_stop_events(identity, batch, run=result.get("run"), source=stop_events.SOURCE_APP)
         return {"success": True, **result}
@@ -623,6 +627,117 @@ def get_live_positions(branch: Optional[str] = None) -> Dict[str, Any]:
         raise
     except Exception as exc:
         frappe.log_error(frappe.get_traceback(), "jarz_courier get_live_positions failed")
+        return {"success": False, "error": str(exc)}
+
+
+def _scoped_branches(branch: Optional[str] = None) -> List[str]:
+    """The caller's POS Profiles, narrowed to *branch* when one is asked for.
+
+    Same rule as :func:`get_live_positions`: never unscoped, and an empty scope means
+    nothing — a branch list that resolves to empty must not widen into "everything".
+    """
+    allowed = list(pos_bridge.get_user_pos_profiles() or [])
+    requested = str(branch or "").strip()
+    if requested:
+        if requested not in allowed:
+            frappe.throw(
+                _("You are not assigned to branch {0}").format(requested),
+                frappe.PermissionError,
+            )
+        return [requested]
+    return allowed
+
+
+@frappe.whitelist(allow_guest=False)
+def get_route(
+    party_type: Optional[str] = None,
+    party: Optional[str] = None,
+    date: Optional[str] = None,
+    run: Optional[str] = None,
+) -> Dict[str, Any]:
+    """One courier's route for a site-local day, or for one run. Managers only.
+
+    Give either ``run`` (a Courier Run name) or ``party_type`` + ``party`` (+ ``date``,
+    default today). Reads the durable ``Courier Track Point`` history, never Redis, so
+    yesterday answers as well as now. Returns the ordered points, totals (filtered
+    distance, first / last fix, moving vs stationary seconds), display stops (>= 3 min
+    within 60 m, classified branch / customer / other), the day's Courier Stop Events and
+    Courier Anomalies, and the invoices carried with their stage timestamps.
+
+    Branch-scoped like :func:`get_live_positions`: only the part of a courier's day
+    spent in the caller's branches is returned.
+    """
+    _ensure_ops_permission()
+    try:
+        allowed = _scoped_branches()
+        run_name = str(run or "").strip()
+
+        if run_name:
+            row = route_read.load_run_window(run_name)
+            if not row:
+                frappe.throw(_("Courier Run {0} was not found").format(run_name), frappe.DoesNotExistError)
+            if row.get("branch") not in allowed:
+                frappe.throw(_("You are not assigned to this run's branch"), frappe.PermissionError)
+            start, end = row["window"]
+            return {
+                "success": True,
+                **route_read.build_route(
+                    party_type=row["party_type"],
+                    party=row["party"],
+                    start=start,
+                    end=end,
+                    branches=[row["branch"]],
+                    run=run_name,
+                ),
+            }
+
+        party_type = str(party_type or "").strip()
+        party = str(party or "").strip()
+        if not (party_type and party):
+            frappe.throw(_("Give either a run, or a courier (party_type and party)"), frappe.ValidationError)
+
+        start, end = route_read.window_for_day(date)
+        worked = route_read.courier_branches_in_window(party_type, party, start, end)
+        if worked and not set(worked) & set(allowed):
+            # Data exists, none of it in the caller's branches: refuse rather than
+            # return an empty route that would read as "he did not work that day".
+            frappe.throw(_("You are not assigned to this courier's branch"), frappe.PermissionError)
+        return {
+            "success": True,
+            **route_read.build_route(
+                party_type=party_type,
+                party=party,
+                start=start,
+                end=end,
+                branches=[b for b in worked if b in allowed] or allowed,
+            ),
+        }
+    except (frappe.PermissionError, frappe.ValidationError, frappe.DoesNotExistError):
+        raise
+    except Exception as exc:
+        frappe.log_error(frappe.get_traceback(), "jarz_courier get_route failed")
+        return {"success": False, "error": str(exc)}
+
+
+@frappe.whitelist(allow_guest=False)
+def get_courier_day_summary(date: Optional[str] = None, branch: Optional[str] = None) -> Dict[str, Any]:
+    """Per courier for one day: orders delivered / failed / out, distance, first and last
+    ping, moving vs stationary minutes and anomaly counts by type. Managers only.
+
+    Database-only (Courier Track Point + existing tables), branch-scoped like
+    :func:`get_live_positions`.
+    """
+    _ensure_ops_permission()
+    try:
+        branches = _scoped_branches(branch)
+        return {
+            "success": True,
+            **route_read.build_day_summary(day=date, branches=branches),
+        }
+    except frappe.PermissionError:
+        raise
+    except Exception as exc:
+        frappe.log_error(frappe.get_traceback(), "jarz_courier get_courier_day_summary failed")
         return {"success": False, "error": str(exc)}
 
 

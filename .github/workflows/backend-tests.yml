@@ -190,6 +190,12 @@ jobs:
             test_timeline
             test_action_gate
             test_tamper_watch
+            # Courier tracking history: durable Courier Track Point writes + 120-day
+            # retention, the manager route / day-summary read API, and the live
+            # (5-minute) idle / unexpected-stop / speeding detection with escalation.
+            test_track_points
+            test_route_read
+            test_live_behaviour
           )
           rc=0
           for m in "${MODULES[@]}"; do

@@ -505,16 +505,20 @@ class TestScheduledEntryPoint(unittest.TestCase):
         """A scheduler job that throws every tick gets disabled, switching B9 off."""
         with patch.object(anomaly, "watch_stale_pings", side_effect=RuntimeError("a")), patch.object(
             anomaly, "sweep_unchecked_runs", side_effect=RuntimeError("b")
-        ), patch.object(anomaly, "detect_far_from_pin", side_effect=RuntimeError("c")):
+        ), patch.object(anomaly, "detect_far_from_pin", side_effect=RuntimeError("c")), patch.object(
+            anomaly, "detect_live_behaviour", side_effect=RuntimeError("d")
+        ):
             summary = anomaly.scheduled_detect()
 
-        self.assertEqual({"stale", "runs", "proofs"}, set(summary))
+        self.assertEqual({"stale", "live", "runs", "proofs"}, set(summary))
         self.assertTrue(all(stage.get("error") for stage in summary.values()))
 
     def test_one_failing_stage_does_not_take_the_others_down(self) -> None:
         with patch.object(anomaly, "watch_stale_pings", side_effect=RuntimeError("a")), patch.object(
             anomaly, "sweep_unchecked_runs", return_value={"examined": 2}
-        ), patch.object(anomaly, "detect_far_from_pin", return_value={"checked": 5}):
+        ), patch.object(anomaly, "detect_far_from_pin", return_value={"checked": 5}), patch.object(
+            anomaly, "detect_live_behaviour", return_value={"examined": 1}
+        ):
             summary = anomaly.scheduled_detect()
 
         self.assertTrue(summary["stale"].get("error"))

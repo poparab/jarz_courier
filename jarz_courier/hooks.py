@@ -98,6 +98,10 @@ scheduler_events = {
             "jarz_courier.services.anomaly.scheduled_detect",
         ],
     },
+    "daily": [
+        # 120-day retention of Courier Track Point. Daily, in bounded batches.
+        "jarz_courier.services.track_points.scheduled_purge",
+    ],
     "daily_long": [
         "jarz_courier.services.consensus_pin.scheduled_promote",
     ],
@@ -161,6 +165,8 @@ try:
     _tracking.ingest_ping
     _tracking.ingest_pings
     _tracking.get_live_positions
+    _tracking.get_route
+    _tracking.get_courier_day_summary
 except Exception:
     pass
 

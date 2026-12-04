@@ -13,7 +13,7 @@ Three things carry the weight:
 from __future__ import annotations
 
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta
 from unittest.mock import MagicMock, patch
 
 from jarz_courier.tests import _support
@@ -301,7 +301,10 @@ class TestIngestHook(unittest.TestCase):
         api._record_stop_events(self.IDENTITY, pings, run="CRUN-1", source=source)
 
     def test_a_good_ping_reaches_the_detector_with_the_current_run(self) -> None:
-        self.hook([{"latitude": 30.0449, "longitude": 31.2357, "timestamp": "2026-10-14 12:30:00"}])
+        # Relative to the real clock: normalise_fix rejects fixes older than its
+        # backlog window, so a hard-coded date turned this test red a week later.
+        recent = (datetime.now() - timedelta(minutes=5)).strftime("%Y-%m-%d %H:%M:%S")
+        self.hook([{"latitude": 30.0449, "longitude": 31.2357, "timestamp": recent}])
         kwargs = self.process.call_args.kwargs
         self.assertEqual([STOP], kwargs["stops"])
         self.assertEqual("CRUN-1", kwargs["run"])
