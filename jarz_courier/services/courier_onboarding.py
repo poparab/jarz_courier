@@ -298,15 +298,17 @@ def _set_pin(user: str, pin: str) -> None:
 def courier_links() -> Dict[str, Optional[str]]:
     """Where a courier goes to use the app.
 
-    ``apk_url`` is ``None``: there is no courier APK setting. (jarz_pos's
+    ``apk_url`` is the courier's own download page, ``/courier/download/``, published
+    by ``jarz_courier_mobile/scripts/publish_courier_apk.ps1`` on each host. (jarz_pos's
     ``mobile_apk_download_url`` points at the POS app, which a courier must not be
-    given.) The client treats a missing link as "not published yet".
+    given.)
     """
     try:
         web_url: Optional[str] = frappe.utils.get_url("/courier/")
+        apk_url: Optional[str] = frappe.utils.get_url("/courier/download/")
     except Exception:
-        web_url = None
-    return {"web_url": web_url, "apk_url": None}
+        web_url = apk_url = None
+    return {"web_url": web_url, "apk_url": apk_url}
 
 
 def _clean(value: Any) -> str:
