@@ -611,19 +611,31 @@ class TestEnsureRoleProfile(unittest.TestCase):
             name = _real_ensure_role_profile()
         return name, get_doc, profile
 
-    def test_it_is_created_with_only_the_courier_role(self) -> None:
+    def test_it_is_created_with_the_courier_and_hr_self_service_roles(self) -> None:
         name, get_doc, profile = self._run()
         self.assertEqual("Jarz Courier", name)
         spec = get_doc.call_args.args[0]
         self.assertEqual("Role Profile", spec["doctype"])
         self.assertEqual("Jarz Courier", spec["role_profile"])
-        self.assertEqual([{"role": ROLE}], spec["roles"])
+        self.assertEqual([{"role": ROLE}, {"role": "Employee"}], spec["roles"])
         profile.insert.assert_called_once()
 
-    def test_an_existing_profile_is_left_alone(self) -> None:
-        name, get_doc, _ = self._run(profile_exists=True)
+    def test_an_existing_profile_gains_the_missing_employee_role(self) -> None:
+        name, get_doc, profile = self._run(profile_exists=True)
         self.assertEqual("Jarz Courier", name)
+        profile.append.assert_called_once_with("roles", {"role": "Employee"})
+        profile.save.assert_called_once()
+
+    def test_an_existing_complete_profile_is_left_alone(self) -> None:
+        def exists(doctype, filters=None):
+            return True
+
+        with patch.object(svc.frappe.db, "exists", side_effect=exists), patch.object(
+            svc.frappe, "get_all", return_value=[ROLE, "Employee"]
+        ), patch.object(svc.frappe, "get_doc") as get_doc:
+            self.assertEqual("Jarz Courier", _real_ensure_role_profile())
         get_doc.assert_not_called()
+
 
     def test_a_missing_role_means_run_migrate(self) -> None:
         with self.assertRaises(frappe.ValidationError):
@@ -632,6 +644,17 @@ class TestEnsureRoleProfile(unittest.TestCase):
     def test_an_existing_profile_without_the_role_is_refused(self) -> None:
         with self.assertRaises(frappe.ValidationError):
             self._run(profile_exists=True, profile_has_role=False)
+
+
+class TestCourierOnlyAccount(unittest.TestCase):
+    def test_the_hr_employee_role_is_accepted(self) -> None:
+        with patch.object(svc, "_roles_of", return_value={ROLE, "Employee"}):
+            svc._ensure_courier_only_account("c@x.com", require_role=True)
+
+    def test_a_pos_role_is_still_refused(self) -> None:
+        with patch.object(svc, "_roles_of", return_value={"Employee", "Jarz Cashier"}):
+            with self.assertRaises(frappe.ValidationError):
+                svc._ensure_courier_only_account("c@x.com")
 
 
 # ---------------------------------------------------------------------------

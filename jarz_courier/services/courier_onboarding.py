@@ -238,6 +238,12 @@ def resolve_active_branch(
 #: drops any role granted directly.
 ROLE_PROFILE = "Jarz Courier"
 
+#: HR self-service roles a courier login may also hold. Couriers are Employees: their
+#: existing login often carries HRMS's "Employee" role (check-in, leave), which grants
+#: nothing in the POS. Setup accepts it instead of refusing the login, and the courier
+#: Role Profile carries it so v16's rebuild-roles-from-profiles keeps it.
+HR_SELF_SERVICE_ROLES = ("Employee",)
+
 #: A courier's login on a site that has not turned on login by mobile number. The
 #: mobile app always sends the normalized mobile as the username, so the User's email
 #: only matters to Frappe, never to the courier.
@@ -359,17 +365,39 @@ def ensure_courier_role_profile() -> str:
                     ROLE_PROFILE, ROLES.COURIER
                 )
             )
+        _ensure_hr_roles_on_profile()
         return ROLE_PROFILE
 
     profile = frappe.get_doc(
         {
             "doctype": "Role Profile",
             "role_profile": ROLE_PROFILE,
-            "roles": [{"role": ROLES.COURIER}],
+            "roles": [{"role": r} for r in (ROLES.COURIER, *_existing_hr_roles())],
         }
     )
     profile.insert(ignore_permissions=True)
     return ROLE_PROFILE
+
+
+def _existing_hr_roles() -> List[str]:
+    return [r for r in HR_SELF_SERVICE_ROLES if frappe.db.exists("Role", r)]
+
+
+def _ensure_hr_roles_on_profile() -> None:
+    """Add any missing HR self-service role to an existing courier Role Profile."""
+    have = set(
+        frappe.get_all(
+            "Has Role", filters={"parenttype": "Role Profile", "parent": ROLE_PROFILE}, pluck="role"
+        )
+        or []
+    )
+    missing = [r for r in _existing_hr_roles() if r not in have]
+    if not missing:
+        return
+    profile = frappe.get_doc("Role Profile", ROLE_PROFILE)
+    for role in missing:
+        profile.append("roles", {"role": role})
+    profile.save(ignore_permissions=True)
 
 
 def _roles_of(user: str) -> set:
@@ -385,7 +413,7 @@ def _ensure_courier_only_account(user: str, *, require_role: bool = False) -> No
     accounts that exist only to deliver.
     """
     roles = _roles_of(user)
-    extra = sorted(roles - {ROLES.COURIER})
+    extra = sorted(roles - {ROLES.COURIER} - set(HR_SELF_SERVICE_ROLES))
     if extra:
         frappe.throw(
             _("{0} also has the role(s) {1}, so it is not a courier-only login and cannot be set up here.").format(
