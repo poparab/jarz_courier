@@ -35,6 +35,16 @@ SHAPE_KEYS = {
     "run",
     "details",
     "status",
+    "latitude",
+    "longitude",
+    "accuracy_m",
+    "address",
+    "observed",
+    "unit",
+    "pin_latitude",
+    "pin_longitude",
+    "pin_source",
+    "can_apply_location",
 }
 
 

@@ -33,7 +33,7 @@ import frappe
 from frappe import _
 from frappe.utils import flt
 
-from jarz_courier.constants import DOCTYPES, INVOICE_STATE, QUERY_LIMITS
+from jarz_courier.constants import DOCTYPES, INVOICE_STATE, PROOF_TYPES, QUERY_LIMITS
 from jarz_courier.services import pos_bridge
 
 #: Fields that exist on every ERPNext Sales Invoice plus jarz_pos fixtures that
@@ -189,7 +189,13 @@ def get_stop(*, invoice_id: str) -> Dict[str, Any]:
     stop = _stop_summary(row, address_map, code_required=delivery_code_required())
     stop["items"] = _item_summary(name)
     stop["notes"] = _invoice_notes(name)
-    stop["proofs"] = _proofs(name)
+    all_proofs = _proofs(name)
+    # A Failed Attempt photo is not proof the order was delivered: keep it out of
+    # ``proofs`` (which the app reads as "POD captured") and expose it on its own.
+    stop["proofs"] = [p for p in all_proofs if p.get("proof_type") != PROOF_TYPES.FAILED_ATTEMPT]
+    stop["failed_attempt_proofs"] = [
+        p for p in all_proofs if p.get("proof_type") == PROOF_TYPES.FAILED_ATTEMPT
+    ]
     return stop
 
 
@@ -249,6 +255,7 @@ def _stop_summary(
             "latitude": address.get("latitude"),
             "longitude": address.get("longitude"),
             "geo_source": address.get("geo_source") or "",
+            "pin_source": address.get("geo_source") or "",
             "geo_confidence": address.get("geo_confidence"),
         },
         "amount_to_collect": flt(row.get("outstanding_amount")),

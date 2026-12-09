@@ -56,6 +56,9 @@ _PROOF_TYPE_ALIASES = {
     "signature": PROOF_TYPES.SIGNATURE,
     "sign": PROOF_TYPES.SIGNATURE,
     "otp": PROOF_TYPES.OTP,
+    "failed attempt": PROOF_TYPES.FAILED_ATTEMPT,
+    "failed_attempt": PROOF_TYPES.FAILED_ATTEMPT,
+    "failed": PROOF_TYPES.FAILED_ATTEMPT,
 }
 
 

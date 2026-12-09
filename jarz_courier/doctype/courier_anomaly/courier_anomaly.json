@@ -24,6 +24,7 @@
   "threshold_value",
   "unit",
   "column_break_measure",
+  "accuracy_m",
   "latitude",
   "longitude",
   "section_break_context",
@@ -53,7 +54,7 @@
    "in_list_view": 1,
    "in_standard_filter": 1,
    "label": "Type",
-   "options": "\nDetour\nExcessive Idle\nSpeeding\nDelivered Far From Pin\nPing Gap\nMock GPS\nUnexpected Stop\nStale Ping\nTracker Mode Changed\nTracking Lost\nAction Refused\nDelivery Code Failed",
+   "options": "\nDetour\nExcessive Idle\nSpeeding\nDelivered Far From Pin\nPing Gap\nMock GPS\nUnexpected Stop\nStale Ping\nTracker Mode Changed\nTracking Lost\nAction Refused\nDelivery Code Failed\nCustomer Location Differs",
    "reqd": 1
   },
   {
@@ -152,6 +153,13 @@
    "fieldtype": "Column Break"
   },
   {
+   "description": "Reported accuracy radius of the fix behind latitude/longitude, in metres. 0 or blank means not reported.",
+   "fieldname": "accuracy_m",
+   "fieldtype": "Float",
+   "label": "Fix Accuracy (m)",
+   "precision": "1"
+  },
+  {
    "fieldname": "latitude",
    "fieldtype": "Float",
    "label": "Latitude",
@@ -232,7 +240,7 @@
  ],
  "index_web_pages_for_search": 0,
  "links": [],
- "modified": "2026-10-14 18:00:00.000000",
+ "modified": "2026-12-10 12:00:00.000000",
  "modified_by": "Administrator",
  "module": "Jarz Courier",
  "name": "Courier Anomaly",

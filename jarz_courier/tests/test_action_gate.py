@@ -352,9 +352,14 @@ class TestGateWiring(_RunCase):
             run.action_gate, "get_settings", return_value={"enabled": True, "radius_m": 300, "max_fix_age_sec": 300}
         ):
             result = run.get_my_run()
+        gate_block = result["action_gate"]
         self.assertEqual(
-            {"enabled": True, "radius_m": 300, "max_fix_age_sec": 300}, result["action_gate"]
+            {"enabled": True, "radius_m": 300, "max_fix_age_sec": 300},
+            {k: gate_block[k] for k in ("enabled", "radius_m", "max_fix_age_sec")},
         )
+        # courier-pin-feedback: the same block carries the two new app settings.
+        self.assertEqual(150, gate_block["far_from_pin_m"])
+        self.assertIs(False, gate_block["require_failed_photo"])
 
 
 class TestDeliveryCode(_RunCase):

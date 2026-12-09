@@ -40,6 +40,7 @@ from jarz_courier.constants import (
     DOCTYPES,
     GEO_SOURCE_COURIER_VERIFIED,
     GEO_SOURCE_COURIER_WEB,
+    PROOF_TYPES,
     QUERY_LIMITS,
 )
 from jarz_courier.services import geo_track, pos_bridge
@@ -309,7 +310,13 @@ def _candidate_proofs(*, days: int, limit: int) -> List[Dict[str, Any]]:
     try:
         rows = frappe.get_all(
             DOCTYPES.DELIVERY_PROOF,
-            filters={"captured_at": [">=", since], "is_mocked": 0},
+            # A Failed Attempt photo is where a courier stood at an order they did NOT
+            # deliver - not evidence of where the customer is.
+            filters={
+                "captured_at": [">=", since],
+                "is_mocked": 0,
+                "proof_type": ["!=", PROOF_TYPES.FAILED_ATTEMPT],
+            },
             fields=[
                 "name",
                 "sales_invoice",

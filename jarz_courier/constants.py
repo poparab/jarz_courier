@@ -80,8 +80,11 @@ class PROOF_TYPES:
     PHOTO = "Photo"
     SIGNATURE = "Signature"
     OTP = "OTP"
+    #: A photo taken at the door of a delivery that FAILED. Never evidence that the
+    #: order was delivered: every reader that means "delivered here" must skip it.
+    FAILED_ATTEMPT = "Failed Attempt"
 
-    ALL = (PHOTO, SIGNATURE, OTP)
+    ALL = (PHOTO, SIGNATURE, OTP, FAILED_ATTEMPT)
 
 
 # ── Deposit declaration ────────────────────────────────────────────────
@@ -138,6 +141,8 @@ class ANOMALY_TYPE:
     TRACKING_LOST = "Tracking Lost"
     ACTION_REFUSED = "Action Refused"
     DELIVERY_CODE_FAILED = "Delivery Code Failed"
+    # courier-pin-feedback (2026-12-10)
+    LOCATION_DIFFERS = "Customer Location Differs"
 
     ALL = (
         DETOUR,
@@ -152,6 +157,7 @@ class ANOMALY_TYPE:
         TRACKING_LOST,
         ACTION_REFUSED,
         DELIVERY_CODE_FAILED,
+        LOCATION_DIFFERS,
     )
 
 
@@ -209,6 +215,12 @@ GEO_SOURCE_COURIER_WEB = "courier_web"
 #: not a door — measuring a POD against one produces a 2 km "anomaly" for every
 #: address that has never been pinned properly, which is most of them.
 GEO_SOURCE_CUSTOMER_PIN = "customer_pin"
+
+#: The weakest pin Delivered-Far-From-Pin measures against (courier-pin-feedback,
+#: 2026-12-10). A pasted maps link is about half of all pins; excluding them left the
+#: detector blind on half the addresses. ``territory_centroid`` stays excluded - it is
+#: a district. The pin's own accuracy already widens the radius for vague links.
+GEO_SOURCE_POS_LINK = "pos_link"
 
 
 # ── Realtime events declared by THIS app ───────────────────────────────
@@ -372,6 +384,7 @@ __all__ = [
     "DUTY_STATUS",
     "GEO_SOURCE_COURIER_VERIFIED",
     "GEO_SOURCE_CUSTOMER_PIN",
+    "GEO_SOURCE_POS_LINK",
     "INVOICE_STATE",
     "LOCAL_WS_EVENTS",
     "OWNTRACKS",

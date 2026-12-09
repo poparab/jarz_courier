@@ -21,8 +21,8 @@ from typing import Any, Dict, List, Optional
 import frappe
 from frappe import _
 
-from jarz_courier.constants import ANOMALY_STATUS, DOCTYPES, ROLES, SEVERITY
-from jarz_courier.services import pos_bridge
+from jarz_courier.constants import ANOMALY_STATUS, ANOMALY_TYPE, DOCTYPES, ROLES, SEVERITY
+from jarz_courier.services import geo_track, pos_bridge
 
 #: Hard ceiling on one page of the feed, whatever the client asks for.
 MAX_LIMIT = 200
@@ -45,7 +45,21 @@ _ALERT_FIELDS = [
     "run",
     "reason",
     "status",
+    "latitude",
+    "longitude",
+    "accuracy_m",
+    "address",
+    "observed_value",
+    "unit",
+    "review_notes",
 ]
+
+#: Finding types whose coordinates a manager may approve as the customer's location.
+LOCATION_TYPES = (ANOMALY_TYPE.LOCATION_DIFFERS, ANOMALY_TYPE.FAR_FROM_PIN)
+
+#: Prefix of the line ``apply_alert_location`` appends to ``review_notes``. Its presence
+#: is how a finding is known to have been applied already.
+APPLIED_MARKER = "Location applied"
 
 
 def _ensure_alert_permission() -> None:
@@ -94,9 +108,40 @@ def _party_names(rows: List[Dict[str, Any]]) -> Dict[tuple, str]:
     return names
 
 
-def _shape(row: Dict[str, Any], names: Dict[tuple, str]) -> Dict[str, Any]:
+def _address_pins(rows: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    """``{address: current geo}`` for the addresses of location findings, one read each."""
+    pins: Dict[str, Dict[str, Any]] = {}
+    for row in rows:
+        address = str(row.get("address") or "").strip()
+        if not address or address in pins or row.get("anomaly_type") not in LOCATION_TYPES:
+            continue
+        try:
+            pins[address] = pos_bridge.get_address_geo(address) or {}
+        except Exception:
+            pins[address] = {}
+    return pins
+
+
+def _can_apply(row: Dict[str, Any]) -> bool:
+    return bool(
+        row.get("anomaly_type") in LOCATION_TYPES
+        and str(row.get("address") or "").strip()
+        and geo_track.is_valid_coordinate(row.get("latitude"), row.get("longitude"))
+        and APPLIED_MARKER not in str(row.get("review_notes") or "")
+    )
+
+
+def _shape(
+    row: Dict[str, Any],
+    names: Dict[tuple, str],
+    pins: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
     key = (row.get("party_type"), row.get("party"))
     detected = row.get("detected_on")
+    address = str(row.get("address") or "").strip()
+    pin = (pins or {}).get(address) or {}
+    pin_lat, pin_lng = pin.get("custom_latitude"), pin.get("custom_longitude")
+    has_pin = geo_track.is_valid_coordinate(pin_lat, pin_lng)
     return {
         "name": row.get("name"),
         "anomaly_type": row.get("anomaly_type"),
@@ -110,6 +155,16 @@ def _shape(row: Dict[str, Any], names: Dict[tuple, str]) -> Dict[str, Any]:
         "run": row.get("run"),
         "details": row.get("reason"),
         "status": row.get("status"),
+        "latitude": row.get("latitude"),
+        "longitude": row.get("longitude"),
+        "accuracy_m": row.get("accuracy_m"),
+        "address": address or None,
+        "observed": row.get("observed_value"),
+        "unit": row.get("unit"),
+        "pin_latitude": float(pin_lat) if has_pin else None,
+        "pin_longitude": float(pin_lng) if has_pin else None,
+        "pin_source": pin.get("custom_geo_source") if has_pin else None,
+        "can_apply_location": _can_apply(row),
     }
 
 
@@ -163,7 +218,8 @@ def list_alerts(
             or []
         )
         names = _party_names(rows)
-        return {"alerts": [_shape(r, names) for r in rows], **_counts(branches)}
+        pins = _address_pins(rows)
+        return {"alerts": [_shape(r, names, pins) for r in rows], **_counts(branches)}
     except (frappe.PermissionError, frappe.ValidationError):
         raise
     except Exception as exc:
@@ -215,4 +271,69 @@ def acknowledge_alert(
     doc.save(ignore_permissions=True)
 
     row = {f: doc.get(f) for f in _ALERT_FIELDS}
-    return _shape(row, _party_names([row]))
+    return _shape(row, _party_names([row]), _address_pins([row]))
+
+
+@frappe.whitelist(allow_guest=False)
+def apply_alert_location(alert: str, notes: Optional[str] = None) -> Dict[str, Any]:
+    """Approve the finding's coordinates as the customer address's new location.
+
+    The write goes through ``pos_bridge.set_address_pin`` with source
+    ``manual_override``: jarz_pos owns the Address geo fields and enforces who may
+    write that source (the line-manager tier), so its refusal is surfaced as-is rather
+    than re-implemented here. On success the finding becomes Reviewed (the controller
+    stamps who and when) and ``review_notes`` records the applied coordinates.
+    """
+    _ensure_alert_permission()
+    name = str(alert or "").strip()
+    if not name:
+        frappe.throw(_("Alert name is required"))
+
+    doc = frappe.get_doc(DOCTYPES.COURIER_ANOMALY, name)
+    if str(doc.branch or "") not in _scoped_branches():
+        frappe.throw(
+            _("You are not assigned to the branch of this alert"), frappe.PermissionError
+        )
+
+    row = {f: doc.get(f) for f in _ALERT_FIELDS}
+    if not _can_apply(row):
+        frappe.throw(_("This alert has no location that can be applied to the customer"))
+
+    address = str(row["address"]).strip()
+    lat, lng = float(row["latitude"]), float(row["longitude"])
+    accuracy = row.get("accuracy_m")
+    user = frappe.session.user
+
+    result = pos_bridge.set_address_pin(
+        address,
+        latitude=lat,
+        longitude=lng,
+        source="manual_override",
+        accuracy_m=accuracy if geo_track.accuracy_is_known(accuracy) else None,
+        note=f"Approved from courier alert {name} by {user}",
+    )
+    if not (isinstance(result, dict) and result.get("success", True)):
+        frappe.throw(str((result or {}).get("error") or _("The location could not be applied")))
+    if isinstance(result, dict) and result.get("accepted") is False:
+        # jarz_pos kept a better pin; claiming success would leave the manager believing
+        # the customer moved when nothing changed.
+        frappe.throw(
+            str(result.get("reason") or _("The address already has an equal or better location"))
+        )
+
+    lines = [f"{APPLIED_MARKER} {lat:.6f},{lng:.6f}"]
+    text = str(notes or "").strip()
+    if text:
+        lines.append(text)
+    existing = str(doc.review_notes or "").strip()
+    doc.review_notes = chr(10).join(([existing] if existing else []) + lines)
+    doc.status = ANOMALY_STATUS.REVIEWED
+    doc.save(ignore_permissions=True)
+
+    return {
+        "success": True,
+        "address": address,
+        "latitude": lat,
+        "longitude": lng,
+        "source": "manual_override",
+    }

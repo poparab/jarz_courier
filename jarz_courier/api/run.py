@@ -26,7 +26,15 @@ import frappe
 from frappe import _
 
 from jarz_courier.constants import INVOICE_STATE, QUERY_LIMITS, ROLES
-from jarz_courier.services import action_gate, courier_onboarding, pos_bridge, run_sheet
+from jarz_courier.services import (
+    action_gate,
+    anomaly,
+    courier_onboarding,
+    failed_delivery,
+    location_report,
+    pos_bridge,
+    run_sheet,
+)
 
 
 def _ensure_run_permission() -> None:
@@ -43,7 +51,11 @@ _DELIVERY_CODE_ERRORS = ("DeliveryCodeRequired", "DeliveryCodeWrong", "DeliveryC
 
 def _is_structured_refusal(exc: BaseException) -> bool:
     return (
-        isinstance(exc, (frappe.PermissionError,) + action_gate.REFUSAL_TYPES)
+        isinstance(
+            exc,
+            (frappe.PermissionError, failed_delivery.FailedDeliveryPhotoRequired)
+            + action_gate.REFUSAL_TYPES,
+        )
         or type(exc).__name__ in _DELIVERY_CODE_ERRORS
     )
 
@@ -100,7 +112,13 @@ def get_my_run(
                 "display_name": identity.get("display_name"),
                 "branch": identity["branch"],
             },
-            "action_gate": action_gate.get_settings(),
+            "action_gate": {
+                **action_gate.get_settings(),
+                # courier-pin-feedback: the app compares its fix to the stop pin with
+                # this radius, and asks for a door photo on a failure when asked to.
+                "far_from_pin_m": int(anomaly.FAR_FROM_PIN_M),
+                "require_failed_photo": failed_delivery.is_required(),
+            },
             **result,
         }
     except frappe.PermissionError:
@@ -168,6 +186,7 @@ def mark_delivered(
     is_mocked: Any = False,
     request_id: Optional[str] = None,
     delivery_code: Optional[str] = None,
+    customer_location_differs: Any = False,
 ) -> Dict[str, Any]:
     """Order handed over. Delegates to jarz_pos lane A3.
 
@@ -180,6 +199,12 @@ def mark_delivered(
     side, so a replay after a device reinstall is still caught. Do not attempt to
     dedupe here as well — a second guard with different keys turns one idempotency
     question into two answers.
+
+    ``customer_location_differs`` (courier-pin-feedback) means "the customer is
+    actually where I am standing". After a *successful* delivery it files one
+    ``Customer Location Differs`` finding for a manager to approve; it never blocks
+    or alters the delivery. The response then carries ``location_report``:
+    ``filed``, ``duplicate`` (an offline replay) or ``no_fix`` (no usable coordinates).
     """
     _ensure_run_permission()
     try:
@@ -188,7 +213,7 @@ def mark_delivered(
             invoice_id, action_gate.ACTION_DELIVERED, latitude, longitude, accuracy_m, is_mocked
         )
         try:
-            return pos_bridge.mark_invoice_delivered(
+            result = pos_bridge.mark_invoice_delivered(
                 invoice_id,
                 latitude=_as_float(latitude),
                 longitude=_as_float(longitude),
@@ -199,6 +224,19 @@ def mark_delivered(
                 request_id=request_id,
                 delivery_code=delivery_code,
             )
+            if _as_bool(customer_location_differs) and isinstance(result, dict) and result.get("success"):
+                result = {
+                    **result,
+                    "location_report": location_report.file_report(
+                        invoice_id,
+                        row,
+                        latitude=_as_float(latitude),
+                        longitude=_as_float(longitude),
+                        accuracy_m=_as_float(accuracy_m),
+                        is_mocked=_as_bool(is_mocked),
+                    ),
+                }
+            return result
         except Exception as exc:
             # Matched by class name: the exceptions are jarz_pos's, and importing them
             # would couple this module to a jarz_pos that may be a deploy behind.
@@ -284,10 +322,12 @@ def mark_failed(
     """
     _ensure_run_permission()
     try:
-        _assert_stop_access(invoice_id, action_label="marking a failed delivery")
+        row = _assert_stop_access(invoice_id, action_label="marking a failed delivery")
         _gate_action(
             invoice_id, action_gate.ACTION_FAILED, latitude, longitude, accuracy_m, is_mocked
         )
+        # Photo of the door, when the owner has switched that on. Supervisors exempt.
+        failed_delivery.assert_photo_present(invoice_id, row)
         return pos_bridge.mark_invoice_failed(
             invoice_id,
             failure_reason=failure_reason,

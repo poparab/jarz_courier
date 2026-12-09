@@ -42,7 +42,8 @@ from jarz_courier.constants import (
     ANOMALY_STATUS,
     ANOMALY_TYPE,
     DOCTYPES,
-    GEO_SOURCE_CUSTOMER_PIN,
+    GEO_SOURCE_POS_LINK,
+    PROOF_TYPES,
     QUERY_LIMITS,
     RUN_STATUS,
     SEVERITY,
@@ -154,6 +155,7 @@ def flag(
     unit: Optional[str] = None,
     latitude: Optional[float] = None,
     longitude: Optional[float] = None,
+    accuracy_m: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Record one finding, at most once per ``dedupe_key``. Never raises.
 
@@ -187,6 +189,7 @@ def flag(
         doc.unit = unit
         doc.latitude = flt(latitude) if latitude is not None else None
         doc.longitude = flt(longitude) if longitude is not None else None
+        doc.accuracy_m = flt(accuracy_m) if accuracy_m is not None else None
         doc.status = ANOMALY_STATUS.OPEN
         doc.detected_on = now_datetime()
         doc.dedupe_key = key
@@ -755,7 +758,7 @@ def detect_far_from_pin(*, hours: int = PROOF_LOOKBACK_HOURS) -> Dict[str, Any]:
     courier stood, which is the same number the proof carries, so comparing them
     would only ever measure the two writes agreeing.
 
-    Skips a proof when the pin's confidence is below ``customer_pin``. A pin derived
+    Skips a proof when the pin's confidence is below ``pos_link``. A pin derived
     from a territory centroid is a district, not a door — measuring a delivery
     against it produces a 2 km "anomaly" for every address that has never been
     pinned properly, which is most of them.
@@ -766,7 +769,7 @@ def detect_far_from_pin(*, hours: int = PROOF_LOOKBACK_HOURS) -> Dict[str, Any]:
         return {"checked": 0, "flagged": 0}
 
     address_by_invoice = _addresses_for_invoices([p.get("sales_invoice") for p in proofs])
-    minimum_rank = pos_bridge.confidence_rank(GEO_SOURCE_CUSTOMER_PIN)
+    minimum_rank = pos_bridge.confidence_rank(GEO_SOURCE_POS_LINK)
 
     checked = 0
     flagged = 0
@@ -774,6 +777,8 @@ def detect_far_from_pin(*, hours: int = PROOF_LOOKBACK_HOURS) -> Dict[str, Any]:
 
     for proof in proofs:
         if proof.get("is_mocked"):
+            continue
+        if proof.get("proof_type") == PROOF_TYPES.FAILED_ATTEMPT:
             continue
         if not geo_track.is_valid_coordinate(proof.get("latitude"), proof.get("longitude")):
             continue
@@ -824,6 +829,7 @@ def detect_far_from_pin(*, hours: int = PROOF_LOOKBACK_HOURS) -> Dict[str, Any]:
             unit="m",
             latitude=proof.get("latitude"),
             longitude=proof.get("longitude"),
+            accuracy_m=proof.get("accuracy_m") if geo_track.accuracy_is_known(proof.get("accuracy_m")) else None,
             dedupe_key=f"far_from_pin::{proof.get('name')}",
         )
         if result.get("created"):
@@ -836,7 +842,10 @@ def _recent_proofs(since: Any) -> List[Dict[str, Any]]:
     try:
         return frappe.get_all(
             DOCTYPES.DELIVERY_PROOF,
-            filters={"captured_at": [">=", since]},
+            # A Failed Attempt photo is taken at the door of an order that was NOT
+            # delivered; measuring it against the pin would flag a courier for
+            # photographing a failure from the wrong place.
+            filters={"captured_at": [">=", since], "proof_type": ["!=", PROOF_TYPES.FAILED_ATTEMPT]},
             fields=[
                 "name",
                 "sales_invoice",
@@ -847,6 +856,7 @@ def _recent_proofs(since: Any) -> List[Dict[str, Any]]:
                 "accuracy_m",
                 "is_mocked",
                 "captured_at",
+                "proof_type",
             ],
             order_by="captured_at desc",
             limit=QUERY_LIMITS.PROOFS_PER_CONSENSUS_PASS,
