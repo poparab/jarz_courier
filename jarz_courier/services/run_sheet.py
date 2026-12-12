@@ -34,7 +34,7 @@ from frappe import _
 from frappe.utils import flt
 
 from jarz_courier.constants import DOCTYPES, INVOICE_STATE, PROOF_TYPES, QUERY_LIMITS
-from jarz_courier.services import pos_bridge
+from jarz_courier.services import pos_bridge, route_embed
 
 #: Fields that exist on every ERPNext Sales Invoice plus jarz_pos fixtures that
 #: predate this project. Safe to select unconditionally.
@@ -108,8 +108,17 @@ def get_run(
     branches: Sequence[str],
     state: str = INVOICE_STATE.OUT_FOR_DELIVERY,
     limit: int = QUERY_LIMITS.RUN_STOPS,
+    with_route: bool = False,
 ) -> Dict[str, Any]:
     """Every stop currently assigned to this courier, in run order.
+
+    ``with_route`` (the courier's run sheet only) asks jarz_pos for the optimised
+    round: the result gains a top-level ``route`` (``None`` when planning fails or
+    the run is not the Out-for-Delivery one), every stop gains ``route_position`` /
+    ``eta`` / ``eta_minutes`` / ``late_by_s``, and ``stops`` comes back in route
+    order. Off by default: the other callers (anomaly watch, tamper watch, assignment
+    watch, stop events, the route read) want the plain list and must not pay for a
+    planner call.
 
     ``branches`` is the caller's validated POS Profile list — passing it in rather
     than resolving it here keeps the branch decision in one place
@@ -119,7 +128,10 @@ def get_run(
     """
     branch_list = [str(b).strip() for b in (branches or []) if str(b or "").strip()]
     if not branch_list or not party_type or not party:
-        return {"stops": [], "totals": _totals([]), "branches": branch_list}
+        empty: Dict[str, Any] = {"stops": [], "totals": _totals([]), "branches": branch_list}
+        if with_route:
+            empty["route"] = None
+        return empty
 
     fields = available_invoice_fields()
     filters = {
@@ -165,7 +177,16 @@ def get_run(
     code_required = delivery_code_required()
     stops = [_stop_summary(row, address_map, code_required=code_required) for row in rows]
 
-    return {"stops": stops, "totals": _totals(stops), "branches": branch_list}
+    result: Dict[str, Any] = {"stops": stops, "totals": _totals(stops), "branches": branch_list}
+    if with_route:
+        route = None
+        if state == INVOICE_STATE.OUT_FOR_DELIVERY and stops:
+            route = route_embed.fetch_route(party_type, party, branch_list)
+        # Route order first, then anything unroutable in the old order; with no
+        # route the list is untouched and the four fields are null.
+        result["stops"] = route_embed.annotate_stops(stops, route)
+        result["route"] = route
+    return result
 
 
 def get_stop(*, invoice_id: str) -> Dict[str, Any]:

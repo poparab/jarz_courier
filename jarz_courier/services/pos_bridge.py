@@ -37,6 +37,7 @@ _MODULE_OWNERS = {
     "jarz_pos.services.courier_delivery": "jarz_pos lane A3 (per-invoice courier transitions)",
     "jarz_pos.services.courier_identity": "jarz_pos lane A5 (courier identity resolution)",
     "jarz_pos.services.delivery_handling": "jarz_pos (delivery + settlement primitives)",
+    "jarz_pos.services.delivery_routing": "jarz_pos (courier route optimisation + arrival times)",
     "jarz_pos.services.geo_resolution": "jarz_pos lane A4 (sole writer of the Address geo fields)",
     "jarz_pos.utils.access_control": "jarz_pos (branch scoping / shift enforcement)",
     "jarz_pos.utils.courier_visibility": "jarz_pos (courier ↔ POS Profile matching)",
@@ -769,3 +770,33 @@ def grant_branch_access(user: str, pos_profile: str, notes: Optional[str] = None
 
 def is_branch_member(user: str, pos_profile: str) -> bool:
     return bool(_call(_BRANCH_ACCESS, "is_member", user, pos_profile))
+
+
+# ---------------------------------------------------------------------------
+# Route optimisation (topic courier-route-eta) — read-only
+# ---------------------------------------------------------------------------
+
+_DELIVERY_ROUTING = "jarz_pos.services.delivery_routing"
+
+
+def get_courier_route(
+    party_type: str, party: str, branches: Optional[Sequence[str]] = None
+) -> Optional[Dict[str, Any]]:
+    """The optimised round + per-order arrival times for one courier's orders in hand.
+
+    ``jarz_pos`` owns the planner (it owns the invoices, the OSRM client and the
+    customer ETA this must agree with). Returns the contract's ``route`` block, or
+    ``None`` when the planner failed — it never raises for a planning problem. A
+    server whose jarz_pos predates the planner raises :class:`PosBridgeUnavailable`
+    like every other bridge call; callers that must not break (the run sheet, the
+    live board) catch that and carry on without a route.
+
+    ``branches`` is a scope, never a widening: an empty list plans nothing.
+    """
+    return _call(
+        _DELIVERY_ROUTING,
+        "plan_courier_route_safe",
+        party_type,
+        party,
+        list(branches) if branches is not None else None,
+    )

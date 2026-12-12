@@ -144,6 +144,9 @@ jobs:
             test_no_gl_writes
             test_courier_onboarding
             test_run_sheet
+            # Courier route + arrival times embedded in the run sheet and live board
+            # (feature courier-route-eta): route order, fail-open, null fields.
+            test_route_embed
             test_api_device
             test_api_duty
             test_api_run

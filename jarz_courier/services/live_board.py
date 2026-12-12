@@ -44,6 +44,7 @@ from jarz_courier.constants import (
 from jarz_courier.services import (
     geo_track,
     location_cache,
+    route_embed,
     route_read,
     run_sheet,
     stop_events,
@@ -115,11 +116,20 @@ def build_courier(
         "on_duty": key in data["on_duty"],
         "last_ping_on": _str_or_none(data["on_duty"].get(key)),
         "orders": [],
+        "route_summary": None,
         "today": {"delivered": 0, "failed": 0, "distance_m": 0},
     }
     try:
         orders = data["orders"].get(key, [])
         base["orders"] = orders
+        if orders:
+            # Route position + arrival time per order and a per-courier summary, from
+            # jarz_pos's planner. Additive and fail-open: no route leaves the orders
+            # exactly as they were and ``route_summary`` null.
+            route = route_embed.fetch_route(key[0], key[1], [branch])
+            if route:
+                base["orders"] = route_embed.annotate_orders(orders, route)
+                base["route_summary"] = route_embed.summary(route)
         base["today"] = {
             "delivered": 0,
             "failed": 0,
