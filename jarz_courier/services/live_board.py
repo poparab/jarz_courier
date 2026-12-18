@@ -26,13 +26,14 @@ never the response; a courier whose row cannot be built is still listed, bare.
 
 from __future__ import annotations
 
+import datetime
 import json
 import logging
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import frappe
-from frappe.utils import getdate
+from frappe.utils import flt, get_datetime, getdate
 
 from jarz_courier.constants import (
     DOCTYPES,
@@ -43,6 +44,7 @@ from jarz_courier.constants import (
 )
 from jarz_courier.services import (
     geo_track,
+    ledger_read,
     location_cache,
     route_embed,
     route_read,
@@ -128,8 +130,15 @@ def build_courier(
             # exactly as they were and ``route_summary`` null.
             route = route_embed.fetch_route(key[0], key[1], [branch])
             if route:
-                base["orders"] = route_embed.annotate_orders(orders, route)
-                base["route_summary"] = route_embed.summary(route)
+                base["orders"] = _in_route_order(route_embed.annotate_orders(orders, route))
+                base["route_summary"] = {
+                    **(route_embed.summary(route) or {}),
+                    # Manager follow-up (2026-12-18): where the round starts, whether a
+                    # manager fixed the order, and the cash the courier is bringing back.
+                    "origin_source": str((route.get("origin") or {}).get("source") or "none"),
+                    "manual_order": bool(route.get("manual_order")),
+                    "to_collect": round(sum(flt(o.get("amount_to_collect")) for o in orders), 2),
+                }
         base["today"] = {
             "delivered": 0,
             "failed": 0,
@@ -270,7 +279,8 @@ def _ofd_orders(branch: str) -> Tuple[Dict[CourierKey, List[Dict[str, Any]]], Di
     Returns ``(orders, pins)``: *orders* is the payload list, *pins* the
     ``{invoice, lat, lng}`` list used for the at-customer test.
     """
-    fields = route_read.invoice_fields()
+    # The run sheet's fields too: money, slot, Woo number and the manager's sequence.
+    fields = list(dict.fromkeys([*route_read.invoice_fields(), *run_sheet.available_invoice_fields()]))
     rows = frappe.get_all(
         "Sales Invoice",
         filters={
@@ -327,11 +337,83 @@ def _ofd_orders(branch: str) -> Tuple[Dict[CourierKey, List[Dict[str, Any]]], Di
                 "out_since": _str_or_none(out_since.get(row["name"])),
                 "arrived_at": _str_or_none(row.get("custom_arrived_at")),
                 "leg_started_at": _str_or_none(row.get("custom_leg_started_at")),
+                **_money_and_slot(row),
             }
         )
         if lat is not None:
             pins.setdefault(key, []).append({"invoice": row["name"], "lat": lat, "lng": lng})
+    _fill_amount_to_collect(orders, rows)
     return orders, pins
+
+
+def _money_and_slot(row: Dict[str, Any]) -> Dict[str, Any]:
+    """Per-order fields the manager's follow-up screen shows. Never raises."""
+    try:
+        sequence = max(0, int(row.get("custom_delivery_sequence") or 0))
+    except (TypeError, ValueError):
+        sequence = 0
+    start, end = _slot_bounds(row)
+    return {
+        "display_id": run_sheet._display_id(row),
+        "grand_total": flt(row.get("grand_total")),
+        "payment_method": row.get("custom_payment_method") or "",
+        "slot_start": start,
+        "slot_end": end,
+        "delivery_sequence": sequence,
+        "manual": sequence > 0,
+        "amount_to_collect": 0.0,  # filled per courier by _fill_amount_to_collect
+    }
+
+
+def _slot_bounds(row: Dict[str, Any]) -> Tuple[Optional[str], Optional[str]]:
+    """``(start, end)`` of the delivery slot as ``YYYY-MM-DDTHH:MM:SS``, or ``(None, None)``.
+
+    Same reading as jarz_pos ``tracking._slot_window``: the Time field arrives as a
+    ``timedelta``; a blank or zero duration means one hour.
+    """
+    day = row.get("custom_delivery_date")
+    start_time = row.get("custom_delivery_time_from")
+    if not day or start_time in (None, ""):
+        return None, None
+    try:
+        midnight = get_datetime(day).replace(hour=0, minute=0, second=0, microsecond=0)
+        if isinstance(start_time, datetime.timedelta):
+            start = midnight + start_time
+        elif isinstance(start_time, datetime.time):
+            start = midnight.replace(hour=start_time.hour, minute=start_time.minute, second=start_time.second)
+        else:
+            start = get_datetime(f"{midnight.date()} {start_time}")
+        duration = row.get("custom_delivery_duration")
+        seconds = duration.total_seconds() if isinstance(duration, datetime.timedelta) else flt(duration)
+        end = start + datetime.timedelta(seconds=seconds if seconds > 0 else 3600)
+        return start.strftime("%Y-%m-%dT%H:%M:%S"), end.strftime("%Y-%m-%dT%H:%M:%S")
+    except Exception:
+        return None, None
+
+
+def _fill_amount_to_collect(
+    orders: Dict[CourierKey, List[Dict[str, Any]]], rows: Sequence[Dict[str, Any]]
+) -> None:
+    """Cash at the door per order, from each courier's ledger rows (as the run sheet)."""
+    by_name = {str(row.get("name")): row for row in rows}
+    try:
+        # One ledger query for the whole branch, however many couriers.
+        owed_all = ledger_read.owed_by_party_and_invoice(list(by_name))
+        for key, items in orders.items():
+            owed = None if owed_all is None else owed_all.get(key, {})
+            for order in items:
+                row = by_name.get(str(order["invoice"])) or {"name": order["invoice"]}
+                order["amount_to_collect"] = ledger_read.amount_to_collect(row, owed)
+    except Exception:
+        _logger().warning("jarz_courier: live board cash-to-collect failed: " + frappe.get_traceback())
+
+
+def _in_route_order(orders: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Route position first; orders the route could not place keep their order, last."""
+    routed = [o for o in orders if o.get("route_position") is not None]
+    rest = [o for o in orders if o.get("route_position") is None]
+    routed.sort(key=lambda o: o["route_position"])
+    return routed + rest
 
 
 def _recent_fixes(branch: str) -> Dict[CourierKey, List[Dict[str, Any]]]:

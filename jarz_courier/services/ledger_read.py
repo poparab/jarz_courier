@@ -124,6 +124,36 @@ def owed_by_invoice(party_type: str, party: str, invoices: List[str]) -> Optiona
     return owed
 
 
+def owed_by_party_and_invoice(invoices: List[str]) -> Optional[Dict[tuple, Dict[str, float]]]:
+    """:func:`owed_by_invoice` for many couriers in ONE query (the live board).
+
+    ``{(party_type, party): {invoice: amount}}``; ``None`` when the read failed.
+    Rows are keyed by the courier on the row, so an invoice reassigned to another
+    courier counts only for the courier who actually holds its ledger row.
+    """
+    names = sorted({str(n).strip() for n in (invoices or []) if str(n or "").strip()})
+    if not names:
+        return {}
+    try:
+        rows = frappe.get_all(
+            LEDGER_DOCTYPE,
+            filters={"reference_invoice": ["in", names], "is_partner_order": ["in", [0, None]]},
+            fields=["party_type", "party", "reference_invoice", "amount"],
+            limit=len(names) * 10,
+        ) or []
+    except Exception:
+        frappe.log_error(frappe.get_traceback(), "jarz_courier: branch ledger read failed")
+        return None
+    out: Dict[tuple, Dict[str, float]] = {}
+    for row in rows:
+        key = (str(row.get("party_type") or ""), str(row.get("party") or ""))
+        name = str(row.get("reference_invoice") or "")
+        if key[1] and name:
+            bucket = out.setdefault(key, {})
+            bucket[name] = round(bucket.get(name, 0.0) + flt(row.get("amount")), 2)
+    return out
+
+
 #: Payment methods where the customer hands the courier cash. Blank counts: older
 #: invoices and sites without the field are cash orders.
 _CASH_METHODS = frozenset({"", "cash"})

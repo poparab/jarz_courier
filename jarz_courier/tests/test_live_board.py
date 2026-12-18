@@ -156,7 +156,50 @@ class TestOfdOrders(unittest.TestCase):
         self.assertIsNone(second["out_since"])
         self.assertEqual([{"invoice": "S1", "lat": 30.05, "lng": 31.2}], pin_map[KEY])
         # One query per table, however many couriers.
-        self.assertEqual(["Sales Invoice", "Invoice State Log"], calls)
+        self.assertEqual(["Sales Invoice", "Invoice State Log", "Courier Transaction"], calls)
+
+    def test_orders_carry_cash_slot_and_the_managers_sequence(self) -> None:
+        import datetime as _dt
+
+        invoices = [
+            {"name": "S1", "customer_name": "Ali", "custom_courier_party_type": "Employee",
+             "custom_courier_party": "HR-EMP-1", "grand_total": 600.0, "outstanding_amount": 0.0,
+             "custom_payment_method": "Cash", "custom_delivery_date": "2026-12-18",
+             "custom_delivery_time_from": _dt.timedelta(hours=18, minutes=30),
+             "custom_delivery_duration": 5400, "custom_delivery_sequence": 2, "woo_order_id": 18001},
+            {"name": "S2", "customer_name": "Sara", "custom_courier_party_type": "Employee",
+             "custom_courier_party": "HR-EMP-1", "grand_total": 320.0, "outstanding_amount": 0.0,
+             "custom_payment_method": "Instapay", "custom_delivery_date": None},
+        ]
+
+        def get_all(doctype, **kw):
+            if doctype == "Sales Invoice":
+                return invoices
+            if doctype == "Courier Transaction":
+                return [
+                    {"party_type": "Employee", "party": "HR-EMP-1", "reference_invoice": "S1", "amount": 600.0},
+                    {"party_type": "Employee", "party": "HR-EMP-1", "reference_invoice": "S2", "amount": 0.0},
+                ]
+            return []
+
+        with patch.object(live_board.frappe, "get_all", side_effect=get_all), patch.object(
+            live_board.ledger_read.frappe, "get_all", side_effect=get_all
+        ), patch.object(live_board.route_read, "invoice_fields", return_value=["name"]), patch.object(
+            live_board.run_sheet, "available_invoice_fields", return_value=["name"]
+        ), patch.object(live_board.run_sheet, "load_address_pins", return_value={}):
+            orders, _ = live_board._ofd_orders("Dokki")
+
+        cash, paid = orders[KEY]
+        self.assertEqual(600.0, cash["amount_to_collect"])
+        self.assertEqual("18001", cash["display_id"])
+        self.assertEqual("2026-12-18T18:30:00", cash["slot_start"])
+        self.assertEqual("2026-12-18T20:00:00", cash["slot_end"])
+        self.assertEqual(2, cash["delivery_sequence"])
+        self.assertTrue(cash["manual"])
+        self.assertEqual(0.0, paid["amount_to_collect"])
+        self.assertEqual("Instapay", paid["payment_method"])
+        self.assertIsNone(paid["slot_start"])
+        self.assertFalse(paid["manual"])
 
 
 class TestTodayCounters(unittest.TestCase):

@@ -53,6 +53,26 @@ class TestOwedByInvoice(unittest.TestCase):
             self.assertIsNone(ledger_read.owed_by_invoice("Employee", "HR-EMP-1", ["INV-1"]))
 
 
+class TestOwedByPartyAndInvoice(unittest.TestCase):
+    def test_one_query_grouped_by_the_courier_on_each_row(self) -> None:
+        rows = [
+            {"party_type": "Employee", "party": "E1", "reference_invoice": "INV-1", "amount": 600.0},
+            {"party_type": "Employee", "party": "E2", "reference_invoice": "INV-2", "amount": 120.0},
+            {"party_type": "Employee", "party": "E2", "reference_invoice": "INV-2", "amount": -20.0},
+        ]
+        with patch.object(ledger_read.frappe, "get_all", return_value=rows) as get_all:
+            owed = ledger_read.owed_by_party_and_invoice(["INV-1", "INV-2"])
+        get_all.assert_called_once()
+        self.assertEqual({("Employee", "E1"): {"INV-1": 600.0}, ("Employee", "E2"): {"INV-2": 100.0}}, owed)
+
+    def test_failure_is_none_and_nothing_is_empty(self) -> None:
+        with patch.object(ledger_read.frappe, "get_all", side_effect=RuntimeError("db")), patch.object(
+            ledger_read.frappe, "log_error"
+        ):
+            self.assertIsNone(ledger_read.owed_by_party_and_invoice(["INV-1"]))
+        self.assertEqual({}, ledger_read.owed_by_party_and_invoice([]))
+
+
 class TestAmountToCollect(unittest.TestCase):
     def test_a_dispatched_cash_order_collects_the_ledger_amount_not_the_zero_balance(self) -> None:
         row = {"name": "INV-1", "outstanding_amount": 0.0, "custom_payment_method": "Cash"}

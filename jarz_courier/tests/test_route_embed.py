@@ -284,15 +284,19 @@ class TestApiAndBoard(unittest.TestCase):
         row, fetch = self.build(ROUTE, _stops("A", "B"))
 
         fetch.assert_called_once_with("Employee", "HR-EMP-1", ["Dokki"])
-        self.assertEqual(["A", "B"], [o["invoice"] for o in row["orders"]])
-        self.assertEqual([2, 1], [o["route_position"] for o in row["orders"]])
-        self.assertEqual([27, 13], [o["eta_minutes"] for o in row["orders"]])
+        # Orders come back in route order (manager follow-up screen, 2026-12-18).
+        self.assertEqual(["B", "A"], [o["invoice"] for o in row["orders"]])
+        self.assertEqual([1, 2], [o["route_position"] for o in row["orders"]])
+        self.assertEqual([13, 27], [o["eta_minutes"] for o in row["orders"]])
         self.assertEqual(
             {
                 "total_duration_s": 2520.0,
                 "finish_at": "2026-12-12T19:47:00",
                 "engine": "osrm",
                 "saving_s": 580.0,
+                "origin_source": ROUTE["origin"]["source"],
+                "manual_order": False,
+                "to_collect": 0.0,
             },
             row["route_summary"],
         )
