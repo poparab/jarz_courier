@@ -28,7 +28,7 @@ from jarz_courier.constants import (
     INVOICE_STATE,
     QUERY_LIMITS,
 )
-from jarz_courier.services import courier_run
+from jarz_courier.services import courier_run, ledger_read
 
 DOCTYPE = DOCTYPES.COURIER_DUTY
 
@@ -273,8 +273,8 @@ def _close_runs(party_type: str, party: str) -> List[Dict[str, Any]]:
 def summarize_duty(duty: Any) -> Dict[str, Any]:
     """Operational reconciliation for one duty window.
 
-    ``expected_cash`` is ``opening_float`` plus the grand total of every COD
-    invoice this courier delivered inside the window. Online-paid orders are
+    ``expected_cash`` is ``opening_float`` plus the cash this courier collected on
+    the orders delivered inside the window, read from their ledger rows. Online-paid orders are
     excluded because the customer already paid the company, so the courier is
     holding nothing for them — including them is how a courier gets accused of a
     shortfall for an order they never touched cash for.
@@ -286,8 +286,12 @@ def summarize_duty(duty: Any) -> Dict[str, Any]:
 
     delivered = _delivered_invoices(party_type, party, window_start, window_end)
 
-    cod_total = sum(flt(row.get("grand_total")) for row in delivered if _is_cash_collected(row))
-    online_total = sum(flt(row.get("grand_total")) for row in delivered if not _is_cash_collected(row))
+    owed = ledger_read.owed_by_invoice(party_type, party, [row.get("name") for row in delivered])
+    collected = {row.get("name"): _cash_collected(row, owed) for row in delivered}
+    cod_total = sum(collected[row.get("name")] for row in delivered)
+    online_total = sum(
+        flt(row.get("grand_total")) for row in delivered if collected[row.get("name")] <= 0
+    )
 
     declared = _declared_deposits(party_type, party, window_start, window_end)
     declared_total = sum(flt(row.get("amount")) for row in declared)
@@ -343,13 +347,19 @@ def _delivered_invoices(
         return []
 
 
-def _is_cash_collected(invoice_row: Dict[str, Any]) -> bool:
-    """True when the courier physically took money for this order.
+def _cash_collected(invoice_row: Dict[str, Any], owed: Optional[Dict[str, float]]) -> float:
+    """Cash the courier physically took for this delivered order.
 
-    Approximated from the invoice's outstanding amount at delivery time: an order
-    already paid online carries no outstanding balance, a COD order does.
+    The courier's ledger row says it (``ledger_read.amount_to_collect``). The
+    invoice's outstanding amount cannot: Out-for-Delivery moves a cash order's
+    receivable onto the courier, so every COD order reads paid by the time it is
+    delivered and the day's cash total came out 0.
     """
-    return flt(invoice_row.get("outstanding_amount")) > 0
+    name = invoice_row.get("name")
+    if owed and name in owed:
+        return ledger_read.amount_to_collect(invoice_row, owed)
+    # No ledger row: the old rule, so a site on an older jarz_pos behaves as before.
+    return flt(invoice_row.get("grand_total")) if flt(invoice_row.get("outstanding_amount")) > 0 else 0.0
 
 
 def _declared_deposits(

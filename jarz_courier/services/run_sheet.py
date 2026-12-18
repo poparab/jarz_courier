@@ -34,7 +34,7 @@ from frappe import _
 from frappe.utils import flt
 
 from jarz_courier.constants import DOCTYPES, INVOICE_STATE, PROOF_TYPES, QUERY_LIMITS
-from jarz_courier.services import pos_bridge, route_embed
+from jarz_courier.services import ledger_read, pos_bridge, route_embed
 
 #: Fields that exist on every ERPNext Sales Invoice plus jarz_pos fixtures that
 #: predate this project. Safe to select unconditionally.
@@ -175,7 +175,8 @@ def get_run(
 
     address_map = _load_addresses(rows)
     code_required = delivery_code_required()
-    stops = [_stop_summary(row, address_map, code_required=code_required) for row in rows]
+    owed = ledger_read.owed_by_invoice(party_type, party, [row.get("name") for row in rows])
+    stops = [_stop_summary(row, address_map, code_required=code_required, owed=owed) for row in rows]
 
     result: Dict[str, Any] = {"stops": stops, "totals": _totals(stops), "branches": branch_list}
     if with_route:
@@ -207,7 +208,10 @@ def get_stop(*, invoice_id: str) -> Dict[str, Any]:
 
     row = rows[0]
     address_map = _load_addresses([row])
-    stop = _stop_summary(row, address_map, code_required=delivery_code_required())
+    owed = ledger_read.owed_by_invoice(
+        row.get("custom_courier_party_type"), row.get("custom_courier_party"), [name]
+    )
+    stop = _stop_summary(row, address_map, code_required=delivery_code_required(), owed=owed)
     stop["items"] = _item_summary(name)
     stop["notes"] = _invoice_notes(name)
     all_proofs = _proofs(name)
@@ -252,6 +256,7 @@ def _stop_summary(
     address_map: Dict[str, Dict[str, Any]],
     *,
     code_required: bool = False,
+    owed: Optional[Dict[str, float]] = None,
 ) -> Dict[str, Any]:
     address_name = row.get("shipping_address_name") or row.get("customer_address") or ""
     address = address_map.get(address_name, {})
@@ -279,7 +284,9 @@ def _stop_summary(
             "pin_source": address.get("geo_source") or "",
             "geo_confidence": address.get("geo_confidence"),
         },
-        "amount_to_collect": flt(row.get("outstanding_amount")),
+        # From the courier's ledger row, not the invoice balance: a cash order
+        # reads fully paid once it is Out for Delivery (ledger_read.owed_by_invoice).
+        "amount_to_collect": ledger_read.amount_to_collect(row, owed),
         "grand_total": flt(row.get("grand_total")),
         "payment_method": row.get("custom_payment_method") or "",
         "payment_confirmation": row.get("custom_payment_confirmation_status") or "",

@@ -87,6 +87,66 @@ def get_unsettled(party_type: str, party: str, limit: int = QUERY_LIMITS.STATEME
         return []
 
 
+def owed_by_invoice(party_type: str, party: str, invoices: List[str]) -> Optional[Dict[str, float]]:
+    """Customer money this courier collects at the door, per invoice.
+
+    ``sum(amount)`` of the courier's ledger rows for each invoice, whatever their
+    status: a row the branch already settled still means the courier takes that
+    cash from the customer. An invoice is in the result only when it HAS a row, so
+    callers can tell "the ledger says 0" (prepaid) from "no row yet". ``None`` means
+    the read failed and the caller must fall back.
+
+    Why not the invoice's ``outstanding_amount``: at Out-for-Delivery jarz_pos moves
+    a cash order's receivable onto the courier (Payment Entry + this row), so the
+    invoice reads fully paid while the courier still has every pound to collect.
+    """
+    names = sorted({str(n).strip() for n in (invoices or []) if str(n or "").strip()})
+    if not (party_type and party and names):
+        return {}
+    filters = _party_filters(party_type, party)
+    filters["reference_invoice"] = ["in", names]
+    try:
+        rows = frappe.get_all(
+            LEDGER_DOCTYPE,
+            filters=filters,
+            fields=["reference_invoice", "amount"],
+            limit=len(names) * 10,
+        ) or []
+    except Exception:
+        frappe.log_error(frappe.get_traceback(), "jarz_courier: per-invoice ledger read failed")
+        return None
+
+    owed: Dict[str, float] = {}
+    for row in rows:
+        name = str(row.get("reference_invoice") or "")
+        if name:
+            owed[name] = round(owed.get(name, 0.0) + flt(row.get("amount")), 2)
+    return owed
+
+
+#: Payment methods where the customer hands the courier cash. Blank counts: older
+#: invoices and sites without the field are cash orders.
+_CASH_METHODS = frozenset({"", "cash"})
+
+
+def amount_to_collect(row: Dict[str, Any], owed: Optional[Dict[str, float]]) -> float:
+    """What the courier takes from the customer for one invoice row.
+
+    The courier's ledger row is the truth when there is one. Without one (an order
+    not yet booked to the courier, or a jarz_pos that predates the row) the unpaid
+    balance counts only for a cash order: an Instapay / wallet / card / credit order
+    still awaiting confirmation is NOT the courier's to collect, and showing its
+    balance would send them to ask a customer who already paid.
+    """
+    name = str(row.get("name") or "")
+    if owed and name in owed:
+        return max(0.0, flt(owed[name]))
+    method = str(row.get("custom_payment_method") or "").strip().lower()
+    if method in _CASH_METHODS:
+        return max(0.0, flt(row.get("outstanding_amount")))
+    return 0.0
+
+
 def get_collected_between(
     party_type: str, party: str, from_date: Any, to_date: Any, limit: int = QUERY_LIMITS.STATEMENT_ROWS
 ) -> List[Dict[str, Any]]:
